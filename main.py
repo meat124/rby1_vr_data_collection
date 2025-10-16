@@ -63,9 +63,9 @@ def robot_state_callback(robot_state: rby.RobotState_A):
     SystemContext.vr_state.joint_positions = robot_state.position # NOTE: where the current robot state is saved 
     SystemContext.vr_state.center_of_mass = robot_state.center_of_mass
 
-    # Preprocess robot_state 
 
-    SystemContext.robot_state = robot
+
+
 
 
 def connect_rby1(address: str, model: str = "a", no_head: bool = False):
@@ -240,6 +240,61 @@ def publish_gv(sock: zmq.Socket):
     while True:
         sock.send(pickle.dumps(SystemContext.vr_state))
         time.sleep(0.1)
+
+# NOTE
+def start_demo_logger(gripper: Gripper | None, fps: int = 30) -> threading.Event:
+    """
+    Starts a daemon thread that prints a dict with:
+      - robot_state.position
+      - gripper.get_state()
+    at ~fps Hz (default 30). Returns a stop_event you can set() to stop it.
+    """
+    period = 1.0 / float(fps)
+    stop_event = threading.Event()
+
+    def _loop():
+        next_t = time.perf_counter()
+        while not stop_event.is_set():
+            # Robot joint positions
+            robot_pos = None
+            try:
+                if SystemContext.robot_state is not None and hasattr(SystemContext.robot_state, "position"):
+                    robot_pos = np.array(SystemContext.robot_state.position, dtype=float)
+                elif SystemContext.vr_state.joint_positions.size > 0:
+                    # fallback to the latest joints cached in vr_state
+                    robot_pos = np.array(SystemContext.vr_state.joint_positions, dtype=float)
+            except Exception as e:
+                logging.warning(f"[demo_logger] Failed to read robot position: {e}")
+
+            # Gripper encoders (actual measured state)
+            grip = None
+            try:
+                if gripper is not None and hasattr(gripper, "get_state"):
+                    grip = gripper.get_state()  # expected to return np.ndarray or None
+            except Exception as e:
+                logging.warning(f"[demo_logger] Failed to read gripper state: {e}")
+
+            # Build a JSON-serializable payload
+            payload = {
+                "ts": time.time(),
+                "robot_position": (robot_pos.tolist() if isinstance(robot_pos, np.ndarray) else None),
+                "gripper_state": (grip.tolist() if isinstance(grip, np.ndarray) else None),
+            }
+            print(json.dumps(payload))
+
+            # pacing at ~30 FPS with drift correction
+            next_t += period
+            sleep_for = next_t - time.perf_counter()
+            if sleep_for > 0:
+                time.sleep(sleep_for)
+            else:
+                # we overran; reset schedule to now to avoid accumulating lag
+                next_t = time.perf_counter()
+
+    t = threading.Thread(target=_loop, name="demo_logger", daemon=True)
+    t.start()
+    logging.info(f"Started demo logger at {fps} FPS")
+    return stop_event
 
 
 def main(args: argparse.Namespace):
