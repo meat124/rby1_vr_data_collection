@@ -106,3 +106,24 @@ class Gripper:
             self.target_q = normalized_q * (self.max_q - self.min_q) + self.min_q
         else:
             self.target_q = (1 - normalized_q) * (self.max_q - self.min_q) + self.min_q
+
+
+    def get_state(self):
+        """
+        Read current gripper encoder values.
+        Returns:
+            np.ndarray: current encoder positions for each servo [id0, id1]
+        """
+        rv = self.bus.group_fast_sync_read_encoder([0, 1])
+        if rv is None:
+            print("[Gripper] Failed to read encoder values.")
+            return None
+        q = np.zeros(2)
+        for dev_id, enc in rv:
+            q[dev_id] = enc
+
+        # normalize
+        q_norm = (q - self.min_q) / (self.max_q - self.min_q)
+
+        # print(q_norm)
+        return q_norm

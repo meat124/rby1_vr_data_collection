@@ -14,6 +14,59 @@ from gripper import Gripper
 from vr_control_state import VRControlState
 import pickle
 
+from rclpy.executors import SingleThreadedExecutor  # or MultiThreadedExecutor
+
+# demo writer 
+from h5py_writer import H5Writer
+
+# ROS2 Camera subscriber
+import rclpy
+
+
+
+from rclpy.node import Node
+from sensor_msgs.msg import Image
+import numpy as np
+import time
+
+from utils import *
+
+from rclpy.qos import qos_profile_sensor_data
+import threading
+
+class HeadCamSub(Node):
+    def __init__(self):
+        super().__init__('head_cam_sub')
+        self._lock = threading.Lock()
+        self._got_first = threading.Event()
+        self._seq = 0
+        # Use sensor-data QoS (BestEffort, small depth) to match camera publishers
+        self.sub = self.create_subscription(
+            Image,
+            '/camera/camera/color/image_raw',  # adjust to your actual topic
+            self.cb,
+            qos_profile_sensor_data,
+        )
+        self.curr_frame = None
+        self.last_stamp = None  # (sec, nsec) from ROS header if you want it
+
+    def cb(self, msg: Image):
+        arr = rosimg_to_numpy(msg)  # should be HxWx3 uint8
+        with self._lock:
+            self.curr_frame = arr  # store latest
+            self.last_stamp = (msg.header.stamp.sec, msg.header.stamp.nanosec)
+            print(self.last_stamp)
+            self._seq += 1
+            self._got_first.set()
+
+    # helper to safely fetch a copy
+    def get_frame_copy(self):
+        with self._lock:
+            if self.curr_frame is None:
+                return None, None, None
+            return self.curr_frame.copy(), self.last_stamp, self._seq
+
+
 logging.basicConfig(
     level=logging.INFO, format="%(asctime)s - %(levelname)-8s - %(message)s"
 )
@@ -46,9 +99,6 @@ class Settings:
 class SystemContext:
     robot_model: Union[rby.Model_A, rby.Model_M] = None
     vr_state: VRControlState = VRControlState()
-
-    # For demo collection 
-    robot_state = None 
 
 
 def open_zmq_pub_socket(bind_address: str) -> zmq.Socket:
@@ -146,10 +196,12 @@ def setup_meta_quest_udp_communication(local_ip: str, local_port: int, meta_ques
                         SystemContext.vr_state.event_left_a_pressed |= primary_button
                         SystemContext.vr_state.event_left_b_pressed |= secondary_button
 
-                        if primary_button:
+                        # HACK: record/stop trigger
+                        if primary_button: # NOTE: equivalent to 'X' in left controller
                             if power_off is not None:
                                 logging.warning("Left X button pressed. Shutting down power.")
                                 power_off()
+                            pass
 
                     if "right" in SystemContext.vr_state.controller_state["hands"]:
                         buttons = SystemContext.vr_state.controller_state["hands"]["right"]["buttons"]
@@ -193,11 +245,11 @@ def handle_vr_button_event(robot: Union[rby.Robot_A, rby.Robot_M], no_head: bool
                     .set_position([0.] * len(SystemContext.robot_model.head_idx))
                     .set_minimum_time(2)
                 )
-            robot.send_command(
-                rby.RobotCommandBuilder().set_command(
-                    cbc
-                )
-            ).get()
+            # robot.send_command(
+            #     rby.RobotCommandBuilder().set_command(
+            #         cbc
+            #     )
+            # ).get()
         SystemContext.vr_state.is_initialized = True
         SystemContext.vr_state.is_stopped = False
 
@@ -242,15 +294,26 @@ def publish_gv(sock: zmq.Socket):
         time.sleep(0.1)
 
 # NOTE
-def start_demo_logger(gripper: Gripper | None, fps: int = 30) -> threading.Event:
+def start_demo_logger(gripper: Gripper | None, h5_writer, fps: int = 30) -> threading.Event:
     """
     Starts a daemon thread that prints a dict with:
       - robot_state.position
       - gripper.get_state()
     at ~fps Hz (default 30). Returns a stop_event you can set() to stop it.
     """
+    print("start demo logger on\n")
     period = 1.0 / float(fps)
     stop_event = threading.Event()
+
+
+    # FIXME: create sub node to retrieve image 
+    headcam_sub = HeadCamSub()  # subclass of rclpy.node.Node
+    executor = SingleThreadedExecutor()
+    executor.add_node(headcam_sub)
+
+    spin_thread = threading.Thread(target=executor.spin, name="ros2_spin", daemon=True)
+    spin_thread.start()
+
 
     def _loop():
         next_t = time.perf_counter()
@@ -258,9 +321,9 @@ def start_demo_logger(gripper: Gripper | None, fps: int = 30) -> threading.Event
             # Robot joint positions
             robot_pos = None
             try:
-                if SystemContext.robot_state is not None and hasattr(SystemContext.robot_state, "position"):
-                    robot_pos = np.array(SystemContext.robot_state.position, dtype=float)
-                elif SystemContext.vr_state.joint_positions.size > 0:
+                if SystemContext.vr_state.joint_positions is not None:
+                    # robot_pos = np.array(SystemContext.robot_state.position, dtype=float)
+                # elif SystemContext.vr_state.joint_positions.size > 0:
                     # fallback to the latest joints cached in vr_state
                     robot_pos = np.array(SystemContext.vr_state.joint_positions, dtype=float)
             except Exception as e:
@@ -274,13 +337,16 @@ def start_demo_logger(gripper: Gripper | None, fps: int = 30) -> threading.Event
             except Exception as e:
                 logging.warning(f"[demo_logger] Failed to read gripper state: {e}")
 
-            # Build a JSON-serializable payload
-            payload = {
-                "ts": time.time(),
-                "robot_position": (robot_pos.tolist() if isinstance(robot_pos, np.ndarray) else None),
-                "gripper_state": (grip.tolist() if isinstance(grip, np.ndarray) else None),
-            }
-            print(json.dumps(payload))
+            if headcam_sub.curr_frame is not None: 
+                print("demo saved\n")
+                h5_writer.put({
+                    "ts": time.time(),
+                    "robot_position": robot_pos,
+                    "gripper_state": grip,
+                    "gripper_target": gripper.get_normalized_target(),
+                    "head_rgb": headcam_sub.curr_frame,
+                    "head_rgb_ts": headcam_sub.last_stamp[1] # (secs, nsecs)
+                })
 
             # pacing at ~30 FPS with drift correction
             next_t += period
@@ -290,6 +356,9 @@ def start_demo_logger(gripper: Gripper | None, fps: int = 30) -> threading.Event
             else:
                 # we overran; reset schedule to now to avoid accumulating lag
                 next_t = time.perf_counter()
+
+            # TODO: if stop record is triggered stop 
+            # 
 
     t = threading.Thread(target=_loop, name="demo_logger", daemon=True)
     t.start()
@@ -306,13 +375,26 @@ def main(args: argparse.Namespace):
     logging.info(f"RB-Y1 gRPC Address   : {args.rby1}")
     logging.info(f"RB-Y1 Model          : {args.rby1_model}")
     logging.info(f"Use Head             : {'No' if args.no_head else 'Yes'}")
+    logging.info("test point 1\n")
+    rclpy.init()
+    logging.info("test point 2\n")
+
+    def power_off_and_stop():
+        rec_data.set()  # stop signal for logging thread
+        h5_writer.stop()  # save h5 file and exit
+        robot.power_off(".*")
 
     socket = open_zmq_pub_socket(args.server)
     robot = connect_rby1(args.rby1, args.rby1_model, args.no_head)
     model = robot.model()
-    setup_meta_quest_udp_communication(args.local_ip, Settings.vr_control_local_port, args.meta_quest_ip,
-                                       Settings.vr_control_meta_quest_port, lambda: robot.power_off(".*"))
-
+    setup_meta_quest_udp_communication(
+        args.local_ip, 
+        Settings.vr_control_local_port, 
+        args.meta_quest_ip,
+        Settings.vr_control_meta_quest_port, 
+        power_off_and_stop,
+    )
+    logging.info("test point3\n")
     gripper = None
     if not args.no_gripper:
         for arm in ["left", "right"]:
@@ -325,9 +407,18 @@ def main(args: argparse.Namespace):
         gripper.homing()
         gripper.start()
         gripper.set_normalized_target(np.array([0.0, 0.0]))
-
+    logging.info("test point 4")
     pub_thread = threading.Thread(target=publish_gv, args=(socket,), daemon=True)
     pub_thread.start()
+
+    logging.info("test point 5\n")
+    output_path = get_next_h5_path()
+    logging.info("test point 6\n")
+    h5_writer = H5Writer(path=output_path, flush_every=60, flush_secs=1.0).start()
+    logging.info("test point 7 \n")
+    rec_data = start_demo_logger(gripper, h5_writer,fps=10)
+
+    logging.info(f"output path is {output_path}\n h5 is {h5_writer}\n")
 
     dyn_robot = robot.get_dynamics()
     dyn_state = dyn_robot.make_state(["base", "link_torso_5", "link_right_arm_6", "link_left_arm_6"],
@@ -603,27 +694,27 @@ def main(args: argparse.Namespace):
                 right_reset = False
                 left_reset = False
 
-                stream.send_command(
-                    rby.RobotCommandBuilder().set_command(
-                        rby.ComponentBasedCommandBuilder()
-                        .set_head_command(
-                            rby.JointPositionCommandBuilder()
-                            .set_command_header(rby.CommandHeaderBuilder().set_control_hold_time(Settings.dt * 10))
-                            .set_position([float(yaw), float(pitch)])
-                            .set_minimum_time(Settings.dt * 1.01)
-                        )
-                        .set_mobility_command(
-                            rby.SE2VelocityCommandBuilder()
-                            .set_command_header(rby.CommandHeaderBuilder().set_control_hold_time(Settings.dt * 10))
-                            .set_velocity(-SystemContext.vr_state.mobile_linear_velocity,
-                                          -SystemContext.vr_state.mobile_angular_velocity)
-                            .set_minimum_time(Settings.dt * 1.01)
-                        )
-                        .set_body_command(
-                            ctrl_builder
-                        )
-                    )
-                )
+                # stream.send_command(
+                #     rby.RobotCommandBuilder().set_command(
+                #         rby.ComponentBasedCommandBuilder()
+                #         .set_head_command(
+                #             rby.JointPositionCommandBuilder()
+                #             .set_command_header(rby.CommandHeaderBuilder().set_control_hold_time(Settings.dt * 10))
+                #             .set_position([float(yaw), float(pitch)])
+                #             .set_minimum_time(Settings.dt * 1.01)
+                #         )
+                #         .set_mobility_command(
+                #             rby.SE2VelocityCommandBuilder()
+                #             .set_command_header(rby.CommandHeaderBuilder().set_control_hold_time(Settings.dt * 10))
+                #             .set_velocity(-SystemContext.vr_state.mobile_linear_velocity,
+                #                           -SystemContext.vr_state.mobile_angular_velocity)
+                #             .set_minimum_time(Settings.dt * 1.01)
+                #         )
+                #         .set_body_command(
+                #             ctrl_builder
+                #         )
+                #     )
+                # )
             except Exception as e:
                 logging.error(e)
                 stream = None
